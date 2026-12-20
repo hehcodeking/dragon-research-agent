@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dragon-research-agent"
-version = "0.3.0"
+version = "0.6.0"
 description = "Auditable multi-agent A-share research workspace with Hithink data adapters"
 readme = "README.md"
 requires-python = ">=3.11"

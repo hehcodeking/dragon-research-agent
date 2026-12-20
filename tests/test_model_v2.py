@@ -292,6 +292,20 @@ class V2TrackerTests(unittest.TestCase):
             if source == "demo":
                 self.assertNotIn("hithink", ratio["source"])
 
+    def test_previous_pool_structure_fills_only_objective_v2_fields(self):
+        sample = frame()
+        sample["structure"] = {"complete": True, "max_height": 4, "theme_counts": {"算力": 6},
+                               "theme_heights": {"算力": [2, 3, 4]}}
+        sample["stocks"][0].update(theme="算力", previous={"date": "2026-09-29", "turnover": 1_000_000_000,
+                                                          "board_count": 4})
+        result = attach(V2Tracker(), sample)
+        factors = factor_map(stage_result(result, AUCTION))
+        self.assertEqual(factors["market_position"]["value"], "市场最高板")
+        self.assertEqual(factors["theme_limit_count"]["value"], 6)
+        self.assertEqual(factors["theme_ladder"]["value"], "梯队完整")
+        self.assertFalse(factors["sector_position"]["available"])
+        self.assertIn("previous_limit_up_pool_structure", factors["market_position"]["source"])
+
     def test_stale_future_or_nontrading_capture_does_not_freeze(self):
         for mode in ("stale", "future", "wrong_day", "closed", "unverified"):
             sample = frame()

@@ -2,7 +2,8 @@
 
 PaperBroker(ledger_path=None, config=None, state=None) keeps an optional atomic,
 locked JSON ledger. mark_market(quotes, trading_date, asof) establishes marks;
-submit(order_id, symbol, side, quantity, quote, asof, exposure_cap=None) returns
+submit(order_id, symbol, side, quantity, quote, asof, exposure_cap=None,
+       theme=None, max_entry_price=None) returns
 an auditable filled/rejected record. status() returns JSON-compatible state.
 Prices and money are Decimal internally and strings in the ledger/results.
 Execution quotes need price, prev_close, limit_up, limit_down, quote_asof and
@@ -125,13 +126,22 @@ class PaperBroker:
         self.path = Path(ledger_path) if ledger_path else None
         self.initial = self._cfg("initial_capital", 100000, positive=True)
         for key, default in (("max_daily_loss", .02), ("max_drawdown", .08),
-                             ("max_exposure", .6), ("max_stock_weight", .2)):
+                             ("max_exposure", .6), ("max_stock_weight", .2),
+                             ("max_theme_weight", .35), ("max_trade_risk", .005),
+                             ("max_portfolio_risk", .015), ("stop_loss_pct", .05)):
             if not ZERO < self._cfg(key, default) <= 1:
                 raise ValueError(f"{key}: must be in (0, 1]")
         for key, default in (("commission_rate", .0003), ("min_commission", 5),
                              ("stamp_tax_rate", .0005), ("transfer_fee_rate", .00001),
                              ("slippage_bps", 5), ("quote_max_age_seconds", 180)):
             self._cfg(key, default, nonnegative=True)
+        buffer = self._cfg("gap_risk_buffer", .02, nonnegative=True)
+        if buffer + self._cfg("stop_loss_pct", .05) > 1:
+            raise ValueError("stop_loss_pct + gap_risk_buffer must be at most 1")
+        if self._cfg("max_entry_gap_pct", .03, nonnegative=True) > 1:
+            raise ValueError("max_entry_gap_pct: must be in [0, 1]")
+        if self._cfg("max_trade_risk", .005) > self._cfg("max_portfolio_risk", .015):
+            raise ValueError("max_trade_risk exceeds max_portfolio_risk")
         if not isinstance(self.config.get("max_positions", 3), int) or isinstance(self.config.get("max_positions", 3), bool) or self.config.get("max_positions", 3) < 1:
             raise ValueError("max_positions: positive integer required")
         self.state = deepcopy(state) if state is not None else self._new_state()
@@ -173,6 +183,11 @@ class PaperBroker:
                 raise ValueError("Unsupported symbol in ledger")
             for key in ("mark", "average_cost"):
                 decimal(pos[key], key, positive=True)
+            # Legacy positions remain liquidatable, but unknown themes freeze buys.
+            if pos.get("theme") is not None and (not isinstance(pos["theme"], str) or not pos["theme"].strip()):
+                raise ValueError("Invalid position theme")
+            if pos.get("risk_fraction") is not None and not ZERO < decimal(pos["risk_fraction"]) <= 1:
+                raise ValueError("Invalid position risk fraction")
             qty = pos["quantity"]
             if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
                 raise ValueError("Invalid position quantity")
@@ -234,7 +249,7 @@ class PaperBroker:
             raise ValueError("Timestamp moves backwards relative to ledger")
         return now
 
-    def _quote(self, symbol, quote, asof, *, for_execution=True):
+    def _quote(self, symbol, quote, asof, *, for_execution=True, for_entry=True):
         if not mainboard(symbol):
             raise ValueError("unsupported_mainboard_symbol")
         if not isinstance(quote, dict):
@@ -251,7 +266,7 @@ class PaperBroker:
         if for_execution:
             if quote.get("suspended") is not False:
                 raise ValueError("suspended_or_unknown")
-            if quote.get("is_st") is not False or quote.get("is_new") is not False:
+            if for_entry and (quote.get("is_st") is not False or quote.get("is_new") is not False):
                 raise ValueError("st_new_or_unknown")
             previous = decimal(quote.get("prev_close"), "prev_close", positive=True)
             up = decimal(quote.get("limit_up"), "limit_up", positive=True)
@@ -281,8 +296,23 @@ class PaperBroker:
         if s["daily_halted"]: reasons.append("daily_loss_limit")
         if s["drawdown_halted"]: reasons.append("max_drawdown_limit")
         if s["stale_marks"]: reasons.append("stale_position_marks")
+        if any(not pos.get("theme") for pos in s["positions"].values()):
+            reasons.append("unknown_position_themes")
+        theme_values = {}
+        planned_risk = ZERO
+        for pos in s["positions"].values():
+            value = decimal(pos["mark"]) * pos["quantity"]
+            label = pos.get("theme") or "unknown"
+            theme_values[label] = theme_values.get(label, ZERO) + value
+            planned_risk += value * self._position_loss_fraction(pos)
         return {"allow_entries": not reasons, "reasons": reasons, "equity": str(money(equity)),
-                "drawdown": float(drawdown), "daily_loss": float(loss)}
+                "drawdown": float(drawdown), "daily_loss": float(loss),
+                "theme_weights": {k: float(v / equity) if equity > 0 else None for k, v in theme_values.items()},
+                "planned_portfolio_risk": float(planned_risk / equity) if equity > 0 else None}
+
+    def _position_loss_fraction(self, pos=None):
+        current = self._cfg("stop_loss_pct", .05) + self._cfg("gap_risk_buffer", .02)
+        return max(current, decimal((pos or {}).get("risk_fraction") or current))
 
     def _refresh_staleness(self, now):
         stale = set(self.state["stale_marks"])
@@ -352,11 +382,18 @@ class PaperBroker:
                 pos["sellable_quantity"] = sum(lot["quantity"] for lot in pos["lots"] if day and lot["bought_on"] < day)
         return result
 
-    def submit(self, order_id, symbol, side, quantity, quote, asof, exposure_cap=None):
+    def submit(self, order_id, symbol, side, quantity, quote, asof, exposure_cap=None,
+               theme=None, max_entry_price=None):
         if not isinstance(order_id, str) or not order_id.strip() or len(order_id) > 200:
             raise ValueError("order_id: nonempty string up to 200 characters required")
         # A retry is the same logical order even if market quotes have changed.
         fingerprint = {"symbol": symbol, "side": side, "quantity": quantity}
+        if theme is not None:
+            fingerprint["theme"] = theme
+        if max_entry_price is not None:
+            fingerprint["max_entry_price"] = str(decimal(max_entry_price, "max_entry_price", positive=True).normalize())
+        if exposure_cap is not None:
+            fingerprint["exposure_cap"] = str(decimal(exposure_cap, "exposure_cap", nonnegative=True).normalize())
         with self._transaction():
             previous = self.state["orders"].get(order_id)
             if previous:
@@ -376,7 +413,7 @@ class PaperBroker:
                     raise ValueError("outside_regular_trading_session")
                 if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
                     raise ValueError("quantity_must_be_positive_integer")
-                price, up, down = self._quote(symbol, quote, now)
+                price, up, down = self._quote(symbol, quote, now, for_entry=(side == "buy"))
                 if (side == "buy" and price >= up) or (side == "sell" and price <= down):
                     raise ValueError("limit_board_unfilled")
                 slip = self._cfg("slippage_bps", 5) / 10000
@@ -403,6 +440,17 @@ class PaperBroker:
                         raise ValueError("buy_requires_100_share_lot")
                     if not risk["allow_entries"]:
                         raise ValueError("risk_block:" + ",".join(risk["reasons"]))
+                    label = theme if theme is not None else quote.get("theme")
+                    if not isinstance(label, str) or not label.strip():
+                        raise ValueError("theme_required_for_buy")
+                    label = label.strip()
+                    if pos and pos.get("theme") != label:
+                        raise ValueError("theme_change_requires_flat_position")
+                    ceiling = decimal(quote["prev_close"]) * (1 + self._cfg("max_entry_gap_pct", .03))
+                    if max_entry_price is not None:
+                        ceiling = min(ceiling, decimal(max_entry_price, "max_entry_price", positive=True))
+                    if fill > ceiling:
+                        raise ValueError("entry_gap_limit")
                     if not pos and len(self.state["positions"]) >= self.config.get("max_positions", 3):
                         raise ValueError("max_positions")
                     if cash < notional + fees:
@@ -423,6 +471,18 @@ class PaperBroker:
                     exposure = equity - cash + price * quantity
                     if exposure > post_equity * cap:
                         raise ValueError("max_exposure")
+                    theme_value = sum((decimal(p["mark"]) * p["quantity"]
+                                       for p in self.state["positions"].values() if p.get("theme") == label), ZERO)
+                    if theme_value + price * quantity > post_equity * self._cfg("max_theme_weight", .35):
+                        raise ValueError("max_theme_weight")
+                    entry_risk = notional * self._position_loss_fraction(pos) + fees + (fill - price) * quantity
+                    existing_stock_risk = decimal(pos["mark"]) * pos["quantity"] * self._position_loss_fraction(pos) if pos else ZERO
+                    if existing_stock_risk + entry_risk > post_equity * self._cfg("max_trade_risk", .005):
+                        raise ValueError("max_trade_risk")
+                    portfolio_risk = sum((decimal(p["mark"]) * p["quantity"] * self._position_loss_fraction(p)
+                                          for p in self.state["positions"].values()), ZERO)
+                    if portfolio_risk + entry_risk > post_equity * self._cfg("max_portfolio_risk", .015):
+                        raise ValueError("max_portfolio_risk")
                     # Fees/slippage are included in risk before accepting entry.
                     if post_equity <= decimal(self.state["day_start_equity"]) * (1 - self._cfg("max_daily_loss", .02)):
                         raise ValueError("post_trade_daily_loss_limit")
@@ -430,8 +490,11 @@ class PaperBroker:
                         raise ValueError("post_trade_drawdown_limit")
                     if not pos:
                         pos = {"quantity": 0, "average_cost": "0", "mark": str(price),
-                               "mark_asof": timestamp(quote["quote_asof"]).isoformat(), "lots": []}
+                               "mark_asof": timestamp(quote["quote_asof"]).isoformat(), "lots": [],
+                               "theme": label, "risk_fraction": str(self._position_loss_fraction())}
                         self.state["positions"][symbol] = pos
+                    else:
+                        pos["risk_fraction"] = str(self._position_loss_fraction(pos))
                     cost = notional + fees
                     total_cost = decimal(pos["average_cost"]) * pos["quantity"] + cost
                     pos["quantity"] += quantity

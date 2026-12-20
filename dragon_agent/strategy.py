@@ -10,6 +10,12 @@ import re
 from zoneinfo import ZoneInfo
 
 from .config import validate_config
+from .structure import in_research_universe, main_board as _main_board, relative_leader_points
+
+
+def main_board(symbol):
+    """Execution-scope helper. Research ranking uses the 10cm/20cm universe."""
+    return _main_board(symbol)
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -27,10 +33,6 @@ def number(value, minimum=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return value if minimum is None or value >= minimum else None
-
-
-def main_board(symbol):
-    return bool(re.fullmatch(r"(?:(?:600|601|603|605)\d{3}\.SH|(?:000|001|002|003)\d{3}\.SZ)", str(symbol)))
 
 
 def _regime(market, config):
@@ -54,7 +56,7 @@ def _regime(market, config):
             "reason": reason, "break_rate": rate}
 
 
-def analyze(snapshot, config=None, now=None, historical=False):
+def analyze(snapshot, config=None, now=None, historical=False, prior_snapshots=None):
     config = validate_config(config)
     if not isinstance(snapshot, dict):
         raise ValueError("快照必须为 JSON 对象")
@@ -121,8 +123,11 @@ def analyze(snapshot, config=None, now=None, historical=False):
         row = dict(stock)
         reasons, excluded, execution_blocks = [], [], []
         components = {}
-        if not main_board(stock.get("symbol")):
-            excluded.append("首版仅研究沪深主板普通股票")
+        band_ok = in_research_universe(stock.get("symbol"))
+        if not band_ok:
+            excluded.append("超出 10cm/20cm 研究范围")
+        elif not main_board(stock.get("symbol")):
+            execution_blocks.append("模拟成交仅支持沪深主板普通股票")
         for key, desc in (("is_st", "ST 状态"), ("is_new", "新股状态")):
             if stock.get(key) is not False:
                 excluded.append(f"{desc}不符合要求或未知")
@@ -134,16 +139,20 @@ def analyze(snapshot, config=None, now=None, historical=False):
         if price is None:
             excluded.append("缺少有效价格")
         height = number(stock.get("board_count"), 0)
+        max_height = number(market.get("max_height"), 0)
         if height is None or int(height) != height:
             excluded.append("连板计数缺失或无效")
             components["leader"] = 0.0
         else:
-            components["leader"] = min(height / 4, 1) * 30
+            points, label = relative_leader_points(int(height), None if max_height is None else int(max_height), 30)
+            components["leader"] = points
+            if height >= 1:
+                row["leader_label"] = label
             if height < 2:
                 excluded.append("未形成至少两板的高度优势")
             if height > config["max_board_count"]:
                 excluded.append("超过连板高度风险上限")
-            reasons.append(f"连板计数 {int(height)}；不等于可验证的连续涨停天数")
+            reasons.append(f"{label}；连板计数 {int(height)}，不等于可验证的连续涨停天数")
         theme = stock.get("theme")
         peers = themes.get(theme, 0) if isinstance(theme, str) and theme else 0
         components["theme"] = min(peers / 4, 1) * 20
@@ -212,16 +221,25 @@ def analyze(snapshot, config=None, now=None, historical=False):
         candidates.append(row)
     candidates.sort(key=lambda row: (-row["score"], str(row.get("symbol", ""))))
     remaining, picked = regime["exposure_cap"], 0
+    loss_fraction = config["stop_loss_pct"] + config["gap_risk_buffer"]
+    remaining_risk = config["max_portfolio_risk"]
     theme_weights = Counter()
     for row in candidates:
         if not row["eligible"] or picked >= config["max_positions"]:
             continue
         theme = row.get("theme")
-        weight = min(config["max_stock_weight"], remaining, max(0, config["max_theme_weight"] - theme_weights[theme]))
+        weight = min(config["max_stock_weight"], remaining,
+                     config["max_trade_risk"] / loss_fraction, remaining_risk / loss_fraction,
+                     max(0, config["max_theme_weight"] - theme_weights[theme]))
         if weight <= .000001:
             continue
-        row["target_weight"] = round(weight, 6)
+        # Floor the budget: rounding up must never exceed a risk cap.
+        weight = math.floor(weight * 1_000_000) / 1_000_000
+        row["target_weight"] = weight
+        row["planned_loss_fraction"] = loss_fraction
+        row["planned_equity_risk"] = round(weight * loss_fraction, 8)
         remaining -= weight
+        remaining_risk -= weight * loss_fraction
         theme_weights[theme] += weight
         picked += 1
     if blockers:
@@ -229,16 +247,26 @@ def analyze(snapshot, config=None, now=None, historical=False):
     warnings.extend([
         "这是规则研究模型，评分不是上涨概率，也不构成收益保证。",
         "target_weight 为条件性研究预算；持仓、现金与成交门禁由模拟券商再次检查。",
+        "仓位按止损加跳空缓冲的假设亏损计算；连续跌停、跳空和 T+1 可使亏损超预算。",
         "涨停原因相同只代表标签相同，不等于经核验的概念板块关系。",
+        "研究范围包含 10cm 与 20cm；模拟成交仍只支持沪深主板普通股票。",
+        "身位分按相对市场最高板计算；绝对连板高度不再单独加满。",
         "连板天梯的 seal_nextday、盘后龙虎榜和今天查到的历史修订值不可用于过去的盘中决策。",
     ])
     if snapshot.get("source") == "demo":
         warnings.insert(0, "合成演示数据：标的名称、价格与统计均为测试构造，不是市场行情。")
+    sentiment = None
+    if prior_snapshots is not None:
+        from .sentiment import sentiment_feedback
+        sentiment = sentiment_feedback(prior_snapshots, snapshot, config)
+        if sentiment.get("regime_transition"):
+            regime = dict(regime)
+            regime["transition_hint"] = sentiment["regime_transition"]
     return {"schema_version": 1, "source": snapshot.get("source"), "trading_date": snapshot.get("trading_date"),
             "asof": snapshot.get("asof"), "decision_time": snapshot.get("available_at"),
             "mode": "historical_research" if historical else "research",
             "blocked": bool(blockers), "blockers": blockers, "warnings": warnings,
-            "market": market, "regime": regime, "candidates": candidates,
+            "market": market, "regime": regime, "sentiment_feedback": sentiment, "candidates": candidates,
             "config": config, "provenance": snapshot.get("provenance", {}),
-            "strategy": {"version": "leader-rules-v1", "weights": {"leader": 30, "theme": 20, "seal": 20, "liquidity": 15, "timing": 15},
-                         "inspiration": "龙头高度、题材聚集、封单结构、成交额和情绪门禁的规则化研究"}}
+            "strategy": {"version": "leader-rules-v1.2-structure", "weights": {"leader": 30, "theme": 20, "seal": 20, "liquidity": 15, "timing": 15},
+                         "inspiration": "相对市场最高板的身位、题材聚集、封单结构、成交额和情绪门禁的规则化研究"}}

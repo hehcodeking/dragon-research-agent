@@ -10,7 +10,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .config import validate_config
-from .strategy import main_board
+from .structure import auction_amount_ratio_fraction, in_research_universe
 
 SH = ZoneInfo("Asia/Shanghai")
 MIN_CONFIDENCE = 0.60
@@ -188,8 +188,8 @@ def recommend_realtime(frame, config=None, now=None):
     candidates = []
     for row in rows:
         reasons, exclusions, avoid = [], [], []
-        if not main_board(row.get("symbol")):
-            avoid.append("超出首版沪深主板研究范围")
+        if not in_research_universe(row.get("symbol")):
+            avoid.append("超出 10cm/20cm 研究范围")
         for field, label in (("is_st", "ST 状态"), ("is_new", "未开板新股状态")):
             if row.get(field) is True:
                 avoid.append(label + "触发排除")
@@ -247,11 +247,17 @@ def recommend_realtime(frame, config=None, now=None):
         gap = _number(auction.get("auction_pct"), -100, 100) if auction_ok else None
         factors.append(_factor("auction_gap", "竞价涨幅（百分点）", gap,
                                _gap_fraction(gap) if gap is not None else None,
-                               "0% 至 5% 得满分；负溢价或过高溢价降低分值（研究阈值）" if gap is not None else missing_auction_reason))
+                               "诊断分，不决定重点观察；超预期需结合昨日形态，不能只看涨幅区间" if gap is not None else missing_auction_reason))
         amount = _number(auction.get("auction_amount"), 0) if auction_ok else None
-        factors.append(_factor("auction_amount", "竞价成交额（元）", amount,
-                               amount / 30_000_000 if amount is not None else None,
-                               "按 3000 万元封顶计分；绝对流动性代理，不证明可成交" if amount is not None else missing_auction_reason))
+        yesterday_turnover = _number(previous.get("turnover"), .000001) if previous_valid else None
+        amount_ratio = amount / yesterday_turnover if amount is not None and yesterday_turnover else None
+        amount_fraction = (auction_amount_ratio_fraction(amount_ratio) if amount_ratio is not None
+                           else (amount / 30_000_000 if amount is not None else None))
+        amount_reason = (
+            f"诊断使用竞价额/昨额 {amount_ratio:.4f}；该分值不决定重点观察" if amount_ratio is not None
+            else "昨额缺失，暂用绝对成交额作诊断代理；不决定重点观察" if amount is not None
+            else missing_auction_reason)
+        factors.append(_factor("auction_amount", "竞价成交额（元）", amount, amount_fraction, amount_reason))
         auction_turnover = _number(auction.get("auction_turnover_pct"), 0, 100) if auction_ok else None
         factors.append(_factor("auction_turnover", "竞价换手率（百分点）", auction_turnover,
                                min(auction_turnover / .5, 1) if auction_turnover is not None else None,
@@ -313,8 +319,9 @@ def recommend_realtime(frame, config=None, now=None):
         missing = [item["label"] for item in factors if not item["available"]]
         if completeness < MIN_CONFIDENCE:
             exclusions.append(f"因子覆盖 {completeness:.0%} 低于 {MIN_CONFIDENCE:.0%}")
+        reasons.append("实时九因子只作诊断排序；重点观察由 V2 证据、环境门禁和一票否决共同决定")
         if score < cfg["min_score"]:
-            reasons.append(f"原始得分低于重点观察阈值 {cfg['min_score']:g}；缺失因子不重新归一化")
+            reasons.append(f"诊断得分低于对照阈值 {cfg['min_score']:g}；缺失因子不重新归一化")
         if not auction_ok:
             reasons.append(auction_reason)
         if participation is not None:
@@ -322,11 +329,11 @@ def recommend_realtime(frame, config=None, now=None):
         if batch is not None:
             reasons.append("批次时戳仅证明某条上游数据的最新时间，不替代逐股时戳")
         exclusions.extend(avoid)
-        focus = not blockers and not exclusions and individual_fresh and score >= cfg["min_score"]
-        action = "回避" if avoid else "重点观察" if focus else "等待确认"
-        candidates.append({**_json_safe(row), "score": score, "confidence": round(completeness, 4),
+        action = "回避" if avoid else "等待确认"
+        candidates.append({**_json_safe(row), "score": score, "diagnostic_score": score,
+                           "score_role": "feature_diagnostics", "confidence": round(completeness, 4),
                            "confidence_label": f"因子覆盖 {completeness:.0%}（非胜率）",
-                           "action": action, "recommendation_eligible": focus,
+                           "action": action, "recommendation_eligible": False,
                            "eligible": False, "execution_ready": False, "target_weight": 0.0,
                            "reasons": reasons, "exclusions": exclusions, "missing_factors": missing,
                            "components": {item["key"]: item["score"] for item in factors},
@@ -337,6 +344,7 @@ def recommend_realtime(frame, config=None, now=None):
     candidates.sort(key=lambda row: (-row["score"], -row["confidence"], str(row.get("symbol", ""))))
     warnings.extend([
         "仅供实时研究观察；所有候选均禁止直接执行，未生成买卖指令。",
+        "重点观察只在 V2 证据齐全、环境门禁通过且无一票否决后给出；九因子得分不能单独晋升。",
         "得分是固定规则分，confidence 是因子覆盖率，两者都不是胜率或收益承诺。",
         "缺失因子保留 null 并贡献零分，其他权重不放大；未知开板次数不当作 0。",
         "竞价换手、盘中累计换手、量占比和服务商量比分别展示，不能互相替代。",
@@ -352,7 +360,10 @@ def recommend_realtime(frame, config=None, now=None):
             "warnings": list(dict.fromkeys(warnings)), "candidates": candidates,
             "regime": {"name": "等待数据" if blockers else "实时观察", "allow_entries": False, "exposure_cap": 0},
             "recommendation_config": {"min_score": cfg["min_score"], "min_confidence": MIN_CONFIDENCE,
-                                      "max_age_seconds": max_age, "weights": dict(WEIGHTS)},
+                                      "max_age_seconds": max_age, "weights": dict(WEIGHTS),
+                                      "watch_owner": "model_v2"},
+            "watch_policy": {"owner": "model_v2", "diagnostics": "realtime_feature_scores",
+                             "execution_ready": False},
             "summary": {"stocks": len(candidates), "actions": dict(Counter(row["action"] for row in candidates))},
             "provenance": frame.get("provenance", {})}
     return _json_safe(report)

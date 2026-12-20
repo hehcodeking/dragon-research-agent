@@ -325,13 +325,47 @@ def _calendar(client, requested: date) -> tuple[bool | None, list[str]]:
     return None, ["calendar:requested_date_not_covered"]
 
 
-def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int = 30) -> dict:
+QUOTE_FIELDS = {"price": "last_price", "prev_close": "prev_price",
+               "change_pct": "price_change_ratio_pct", "turnover": "turnover",
+               "open": "open_price", "high": "high_price", "low": "low_price", "volume": "volume"}
+
+
+def _normalize_mark_symbols(extra_symbols, selected_symbols):
+    if extra_symbols is None:
+        return []
+    if not isinstance(extra_symbols, (list, tuple)):
+        raise DataError("extra_symbols must be a list of thscodes.")
+    marks, seen = [], set(selected_symbols)
+    for symbol in extra_symbols:
+        if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+            raise DataError("extra_symbols contains an invalid thscode.")
+        if symbol not in seen:
+            seen.add(symbol)
+            marks.append(symbol)
+    if len(selected_symbols) + len(marks) > 100:
+        raise DataError("Quote enrichment cannot exceed 100 symbols.")
+    return marks
+
+
+def _mark_quote_row(symbol, quote, stamp):
+    row = {"symbol": symbol, "quote_asof": None, "batch_quote_asof": stamp.isoformat() if stamp else None,
+           "limit_up": None, "limit_down": None, "is_st": None, "is_new": None, "suspended": None}
+    if isinstance(quote, dict):
+        row.update({target: _number(quote.get(source)) for target, source in QUOTE_FIELDS.items()})
+    else:
+        row.update({target: None for target in QUOTE_FIELDS})
+    return row
+
+
+def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int = 30, extra_symbols=None) -> dict:
     """Collect complete pools and enrich at most 100 current-day symbols.
 
     Historical pool availability is capture time, never retroactively backdated.
     Pool ``is_new`` means unopened IPO only, not complete listing eligibility.
     No current quote is ever attached to a historical pool. All unsupported
     execution fields stay null, and ``execution_verified`` is always False.
+    ``extra_symbols`` are quote-only marks for names that left the research pool;
+    they are not ranked as candidates.
     """
     requested = _date(trading_date)
     started = _now()
@@ -339,15 +373,20 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
         raise DataError("A future trading date cannot be collected.")
     if type(max_symbols) is not int or not 1 <= max_symbols <= 100:
         raise DataError("max_symbols must be between 1 and 100.")
+    if extra_symbols is not None:
+        extra_only = _normalize_mark_symbols(extra_symbols, [])
+        if len(extra_only) + max_symbols > 100:
+            raise DataError("Quote enrichment cannot exceed 100 symbols.")
     trading_day_verified, calendar_issues = _calendar(client, requested)
     pools = {name: _pool(client, name, requested) for name in
              ("limit-up-pool", "limit-down-pool", "limit-break-pool")}
     coverage_issues = calendar_issues + [issue for pool in pools.values() for issue in pool["issues"]]
     issues = []
     up = pools["limit-up-pool"]
-    selected = sorted(up["rows"], key=lambda row: (
-        -(_number(row.get("continue_day_cnt"), integer=True) or 0),
-        -(_number(row.get("seal_money")) or 0), row["thscode"]))[:max_symbols]
+    from .structure import select_watch_symbols
+    merged = {row["thscode"]: {"up": row} for row in up["rows"] if isinstance(row, dict) and row.get("thscode")}
+    by_symbol = {row["thscode"]: row for row in up["rows"] if isinstance(row, dict) and row.get("thscode")}
+    selected = [by_symbol[symbol] for symbol in select_watch_symbols(merged, max_symbols) if symbol in by_symbol]
     stocks = []
     for row in selected:
         stocks.append({"symbol": row["thscode"], "name": row.get("name"),
@@ -360,12 +399,16 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
             "suspended": None, "quote_asof": None, "limit_up": None, "limit_down": None,
             "execution_verified": False, "batch_quote_asof": None,
             "open": None, "high": None, "low": None, "volume": None})
+    selected_symbols = [stock["symbol"] for stock in stocks]
+    mark_symbols = _normalize_mark_symbols(extra_symbols, selected_symbols)
+    mark_quotes = [_mark_quote_row(symbol, None, None) for symbol in mark_symbols]
     # Pool timestamps are response-assembly metadata in observed production
     # responses. Only the documented current quote batch can supply asof here.
     source_times = []
-    if stocks and requested == started.date():
+    quote_symbols = selected_symbols + mark_symbols
+    if quote_symbols and requested == started.date():
         try:
-            quote_data = client.get("/api/a-share/prices/snapshot", {"thscodes": ",".join(s["symbol"] for s in stocks)})
+            quote_data = client.get("/api/a-share/prices/snapshot", {"thscodes": ",".join(quote_symbols)})
             stamp = _timestamp(quote_data.get("timestamp"))
             if stamp is None or stamp.date() != requested:
                 issues.append("quotes:missing_timestamp_or_date_mismatch;enrichment_rejected")
@@ -373,11 +416,11 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
                 issues.append("quotes:invalid_shape;enrichment_rejected")
             else:
                 quotes = {}
-                selected_symbols = {stock["symbol"] for stock in stocks}
+                requested_set = set(quote_symbols)
                 quote_shape_ok = True
                 for row in quote_data["item"]:
                     symbol = row.get("thscode") if isinstance(row, dict) else None
-                    if symbol not in selected_symbols or symbol in quotes:
+                    if symbol not in requested_set or symbol in quotes:
                         quote_shape_ok = False
                         break
                     quotes[symbol] = row
@@ -385,20 +428,22 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
                     issues.append("quotes:unexpected_or_duplicate_symbol;enrichment_rejected")
                 else:
                     source_times.append(stamp)
-                    if len(quotes) != len(stocks):
+                    if len(quotes) != len(quote_symbols):
                         issues.append("quotes:some_symbols_missing")
-                    fields = {"price": "last_price", "prev_close": "prev_price",
-                        "change_pct": "price_change_ratio_pct", "turnover": "turnover",
-                        "open": "open_price", "high": "high_price", "low": "low_price", "volume": "volume"}
                     for stock in stocks:
                         if stock["symbol"] in quotes:
                             row = quotes[stock["symbol"]]
-                            stock.update({target: _number(row.get(source)) for target, source in fields.items()})
+                            stock.update({target: _number(row.get(source)) for target, source in QUOTE_FIELDS.items()})
                             stock["batch_quote_asof"] = stamp.isoformat()
+                    mark_quotes = [_mark_quote_row(symbol, quotes.get(symbol), stamp) for symbol in mark_symbols]
+                    if any(row["price"] is None for row in mark_quotes):
+                        issues.append("mark_quotes:some_held_symbols_missing")
         except DataError:
             issues.append("quotes:request_failed;pool_values_only")
-    elif stocks:
+    elif quote_symbols:
         issues.append("quotes:historical_enrichment_unavailable")
+        if mark_symbols:
+            issues.append("mark_quotes:historical_enrichment_unavailable")
     captured = _now()
     asof = max(source_times) if source_times else captured
     # Even a fresh quote batch does not prove that all pool contents are fresh.
@@ -419,7 +464,7 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
         "coverage": {"complete": not coverage_issues, "issues": list(dict.fromkeys(coverage_issues))},
         "market": {"limit_up_count": up["count"], "limit_down_count": pools["limit-down-pool"]["count"],
                    "broken_count": pools["limit-break-pool"]["count"], "max_height": max_height},
-        "stocks": stocks,
+        "stocks": stocks, "mark_quotes": mark_quotes,
         "provenance": {"adapter": "hithink-rest-v1", "base_url": BASE_URL,
             "capture_started_at": started.isoformat(), "captured_at": captured.isoformat(),
             "availability_policy": "capture_time_no_historical_backdating",
@@ -436,7 +481,8 @@ def collect_snapshot(client: HithinkClient, trading_date: str, max_symbols: int 
             "pool_metadata_warnings": [warning for pool in pools.values() for warning in pool["warnings"]],
             "pool_reported_totals": {name: pool["reported_total"] for name, pool in pools.items()},
             "pool_selected": "limit-up-pool", "pool_rows": len(up["rows"]), "selected_symbols": len(stocks),
-            "selection_order": "board_count_desc,seal_money_desc,symbol_asc",
+            "mark_quote_symbols": len(mark_quotes),
+            "selection_order": "10cm_20cm_ladders,board_count_desc,seal_money_desc,symbol_asc",
             "units": {"money": "CNY", "volume": "shares", "percentage": "percentage_points"},
             "issues": issues, "requests": list(getattr(client, "audit", []))}}
 
@@ -484,6 +530,26 @@ def load_snapshot(path) -> dict:
                     "seal_money", "max_seal_money", "limit_up", "limit_down", "open", "high", "low", "volume"):
             if row.get(key) is not None and _number(row[key]) is None:
                 raise DataError("Snapshot numerical fields must be finite numbers or null.")
+        if row.get("quote_asof") is not None:
+            _aware_iso(row["quote_asof"])
+    marks = value.get("mark_quotes")
+    if marks is None:
+        return value
+    if not isinstance(marks, list):
+        raise DataError("Snapshot mark_quotes must be a list.")
+    mark_seen = set()
+    for row in marks:
+        symbol = row.get("symbol") if isinstance(row, dict) else None
+        if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or symbol in mark_seen:
+            raise DataError("Snapshot mark_quotes has invalid or duplicate symbols.")
+        mark_seen.add(symbol)
+        for key in ("price", "prev_close", "change_pct", "turnover", "open", "high", "low", "volume",
+                    "limit_up", "limit_down"):
+            if row.get(key) is not None and _number(row[key]) is None:
+                raise DataError("Snapshot mark_quotes numerical fields must be finite numbers or null.")
+        for key in ("is_st", "is_new", "suspended"):
+            if row.get(key) is not None and type(row[key]) is not bool:
+                raise DataError("Snapshot mark_quotes boolean fields must be true, false or null.")
         if row.get("quote_asof") is not None:
             _aware_iso(row["quote_asof"])
     return value

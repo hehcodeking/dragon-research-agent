@@ -1,11 +1,11 @@
 """Evidence-based 09:25 / 10:00 research snapshots, never order instructions."""
 from copy import deepcopy
-from collections import Counter
 from datetime import datetime, time
 import json
 from pathlib import Path
 
 from .data import SHANGHAI, SYMBOL, _number, save_json
+from .structure import annotate_environment, apply_watch_actions, derived_auction_factors
 from .v2_rules import FACTORS, score_factor
 
 WINDOWS = {"auction_0925": (time(9, 25), time(9, 30)),
@@ -222,6 +222,10 @@ class V2Tracker:
                 factors["auction_amount_ratio"] = {
                     "value": amount / yesterday, "source": str(frame.get("source")) + ":auction_amount/previous_daily_turnover",
                     "observed_at": captured.isoformat(), "available_at": captured.isoformat()}
+            if stage == "auction_0925":
+                for key, evidence in derived_auction_factors(frame, stock, captured.isoformat()).items():
+                    if key not in factors or _evidence(factors.get(key), captured) is None:
+                        factors[key] = evidence
             record = {"captured_at": captured.isoformat(), "trading_date": day, "symbol": symbol,
                       "source": frame.get("source"), "factors": factors,
                       "vetoes": deepcopy(supplied.get("vetoes", {}))}
@@ -242,16 +246,14 @@ class V2Tracker:
             for key in WINDOWS:
                 record = records.get(key)
                 stamp = _iso(record.get("captured_at")) if isinstance(record, dict) else None
-                stages[key] = (score_record(record, key) if frame.get("trading_date") == day and stamp and stamp <= current
-                               and stamp.date() == current.date() and record.get("source") == frame.get("source") else None)
+                scored = (score_record(record, key) if frame.get("trading_date") == day and stamp and stamp <= current
+                          and stamp.date() == current.date() and record.get("source") == frame.get("source") else None)
+                stages[key] = annotate_environment(key, scored) if scored else None
             candidate["model_v2"] = {"version": "2.0", **stages,
                                      "delta": compare_stages(stages["auction_0925"], stages["intraday_1000"])}
-            if any(value and value["vetoes"] for value in stages.values()):
-                candidate.update(action="回避", recommendation_eligible=False)
         result["model_v2"] = {"version": "2.0", "source_document": "docs/source/leader-model-v2.md",
-                              "note": "9:25 与 10:00 各自独立计分；缺证据不补分、不放大权重，一票否决优先。",
+                              "note": "9:25 与 10:00 各自独立计分；缺证据不补分、不放大权重，一票否决优先。重点观察只由完整 V2 结论给出。",
                               "capture_windows": {"auction_0925": "09:25–09:30前", "intraday_1000": "10:00–10:05前"},
                               "freeze_policy": "窗口内首次就绪记录；错过窗口不使用稍后行情回填",
                               "current_date": day, "execution_ready": False}
-        result["summary"]["actions"] = dict(Counter(row["action"] for row in result.get("candidates", [])))
-        return result
+        return apply_watch_actions(result)

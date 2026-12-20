@@ -4,7 +4,12 @@ demo:
 	./run.command demo
 
 test:
-	python3 -m unittest discover -s tests -v
+	@python="$${DRAGON_PYTHON:-}"; \
+	if [ -z "$$python" ] && [ -x "$$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" ]; then \
+	  python="$$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"; \
+	fi; \
+	if [ -z "$$python" ]; then python=python3; fi; \
+	"$$python" -m unittest discover -s tests -v
 
 architecture:
 	./run.command agent-architecture

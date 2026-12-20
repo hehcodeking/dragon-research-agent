@@ -54,6 +54,18 @@ class AgentPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SafetyAgent().run(context)
 
+    def test_safety_agent_rejects_auction_override_after_intraday_freeze(self):
+        context = AgentContext("test", {}, report={"regime": {"allow_entries": False},
+            "candidates": [{"execution_ready": False, "target_weight": 0, "action": "重点观察",
+                            "recommendation_eligible": True,
+                            "model_v2": {
+                                "auction_0925": {"status": "complete", "complete": True, "score": 95,
+                                                 "environment_ok": True, "vetoes": []},
+                                "intraday_1000": {"status": "complete", "complete": True, "score": 70,
+                                                  "environment_ok": True, "vetoes": []}}}]})
+        with self.assertRaises(ValueError):
+            SafetyAgent().run(context)
+
 
 if __name__ == "__main__":
     unittest.main()

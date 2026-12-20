@@ -3,6 +3,8 @@ from copy import deepcopy
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
+from .structure import build_previous_structure, limit_band
+
 
 def money(value):
     return float(Decimal(str(value)).quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
@@ -30,7 +32,8 @@ def demo_snapshots():
         stocks = []
         for i, symbol in enumerate(symbols):
             previous = prices[i]
-            lower, upper = money(previous * .90), money(previous * 1.10)
+            band = .20 if limit_band(symbol) == "20cm" else .10
+            lower, upper = money(previous * (1 - band)), money(previous * (1 + band))
             move = close_moves[day] if i in (0, 1, 3) else (close_moves[day] * .65 if i < 6 else .02)
             closing = min(upper, max(lower, money(previous * (1 + move))))
             opening = money(previous * (1.02 if move > 0 else -.035 + 1))
@@ -48,6 +51,8 @@ def demo_snapshots():
                 "first_limit_time": ["09:32", "09:45", "10:10", "09:40", "10:20", "14:50", "10:00", "11:00"][i],
                 "is_st": i == 7, "is_new": False, "suspended": False,
                 "quote_asof": asof, "limit_up": upper, "limit_down": lower,
+                "auction_amount": money(volume * opening * 0.04),
+                "auction_asof": trading_date + "T09:25:00+08:00",
             })
             prices[i] = closing
         result.append({"schema_version": 1, "source": "demo", "trading_date": trading_date,
@@ -83,9 +88,12 @@ def realtime_demo_frame():
             row["previous"]["open_times"] = None
             row["previous"]["final_seal_time"] = None
         stocks.append(row)
+    merged = {row["symbol"]: {"up": {"continue_day_cnt": row["previous"]["board_count"],
+                                    "limit_up_reason": row.get("theme")}} for row in stocks}
     return {"schema_version": 1, "source": "demo", "trading_date": "2026-09-18",
             "previous_trading_date": "2026-09-17", "asof": stamp, "available_at": stamp,
             "market_asof": stamp, "previous_available_at": "2026-09-18T09:14:00+08:00",
             "is_trading_day": True, "session_status": "continuous",
             "coverage": {"complete": True, "issues": []}, "issues": [], "stocks": stocks,
+            "structure": build_previous_structure(merged, True),
             "provenance": {"generator": "synthetic-realtime-features-v1", "disclaimer": "完全合成，包含额外模拟字段，不代表实际接口具备这些字段"}}

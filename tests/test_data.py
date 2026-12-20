@@ -331,6 +331,35 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(DataError):
                 load_snapshot(path)
 
+    def test_extra_symbols_are_quoted_without_entering_research_rank(self):
+        client = MarketClient()
+        with patch("dragon_agent.data._now", return_value=CAPTURE):
+            result = collect_snapshot(client, "2026-09-30", 30, extra_symbols=["000001.SZ", "600001.SH"])
+        self.assertEqual([row["symbol"] for row in result["stocks"]], ["600001.SH"])
+        self.assertEqual([row["symbol"] for row in result["mark_quotes"]], ["000001.SZ"])
+        self.assertEqual(result["mark_quotes"][0]["price"], 11.0)
+        self.assertIsNone(result["mark_quotes"][0]["quote_asof"])
+        quote_call = [params for path, params in client.calls if path.endswith("/snapshot")][0]
+        self.assertEqual(quote_call["thscodes"].split(","), ["600001.SH", "000001.SZ"])
+        self.assertEqual(result["provenance"]["mark_quote_symbols"], 1)
+
+    def test_historical_extra_symbols_do_not_fetch_todays_quotes(self):
+        client = MarketClient(requested="2026-09-29")
+        historical_ms = int(datetime(2026, 9, 29, 15, tzinfo=SHANGHAI).timestamp() * 1000)
+        client.transform = lambda path, data: {**data, "timestamp": historical_ms}
+        with patch("dragon_agent.data._now", return_value=CAPTURE):
+            result = collect_snapshot(client, "2026-09-29", 30, extra_symbols=["000001.SZ"])
+        self.assertFalse(any(path.endswith("/snapshot") for path, _ in client.calls))
+        self.assertEqual(result["mark_quotes"][0]["symbol"], "000001.SZ")
+        self.assertIsNone(result["mark_quotes"][0]["price"])
+        self.assertIn("mark_quotes:historical_enrichment_unavailable", result["provenance"]["issues"])
+
+    def test_invalid_extra_symbol_fails_before_network(self):
+        client = MarketClient()
+        with self.assertRaises(DataError):
+            collect_snapshot(client, "2026-09-30", 30, extra_symbols=["not-a-symbol"])
+        self.assertFalse(client.calls)
+
     def test_load_rejects_nan_and_duplicate_symbols(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "snapshot.json"

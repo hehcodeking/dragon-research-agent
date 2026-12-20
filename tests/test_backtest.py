@@ -6,7 +6,9 @@ from dragon_agent.backtest import replay
 
 
 ZERO_COST = {"slippage_bps": 0, "commission_rate": 0, "min_commission": 0,
-             "stamp_tax_rate": 0, "transfer_fee_rate": 0, "max_holding_days": 20}
+             "stamp_tax_rate": 0, "transfer_fee_rate": 0, "max_holding_days": 20,
+             "max_trade_risk": .02, "max_portfolio_risk": .06}
+# Larger risk budgets isolate legacy next-open / stop tests from new sizing.
 
 
 def frame(day, price=10, open_price=10, symbol="600001.SH", **stock_changes):
@@ -15,7 +17,9 @@ def frame(day, price=10, open_price=10, symbol="600001.SH", **stock_changes):
             "asof": at, "available_at": at, "coverage": {"complete": True, "issues": []},
             "market": {}, "stocks": [{"symbol": symbol, "name": "Synthetic", "price": price,
             "open": open_price, "prev_close": 10, "limit_up": 11, "limit_down": 9,
-            "quote_asof": at, "is_st": False, "is_new": False, "suspended": False, **stock_changes}]}
+            "quote_asof": at, "is_st": False, "is_new": False, "suspended": False,
+            "theme": "合成主题", "auction_amount": 50_000_000,
+            "auction_asof": day + "T09:25:00+08:00", **stock_changes}]}
 
 
 def signals(snapshot, config=None, now=None, historical=False):
@@ -129,6 +133,31 @@ class ReplayTests(unittest.TestCase):
         self.assertLess(float(result["metrics"]["final_equity"]), 100000)
         self.assertTrue(result["pending_signals"])
         self.assertTrue(result["final_state"]["positions"])
+
+    def test_held_symbol_can_be_marked_from_mark_quotes_after_leaving_pool(self):
+        first = frame("2026-09-28")
+        second = frame("2026-09-29", price=10.5, open_price=10.2)
+        held = deepcopy(second["stocks"][0])
+        second["stocks"] = [frame("2026-09-29", symbol="600002.SH")["stocks"][0]]
+        second["mark_quotes"] = [held]
+        result = self.run_replay([first, second])
+        self.assertTrue(result["final_state"]["positions"])
+        self.assertFalse(result["final_state"]["stale_marks"])
+        self.assertTrue(result["result_valid"])
+        third = frame("2026-09-30", symbol="600002.SH")
+        stale = self.run_replay([first, second, third])
+        self.assertFalse(stale["result_valid"])
+        self.assertTrue(stale["final_state"]["stale_marks"])
+
+    def test_relay_audit_uses_next_open_not_same_day_close(self):
+        frames = [frame("2026-09-28"), frame("2026-09-29", price=10.8, open_price=10.4)]
+        result = self.run_replay(frames)
+        self.assertEqual(result["relay_metrics"]["observations"], 1)
+        self.assertAlmostEqual(result["relay_audit"][0]["open_premium"], 0.04)
+        changed = deepcopy(frames)
+        changed[1]["stocks"][0]["price"] = 9.1
+        other = self.run_replay(changed)
+        self.assertEqual(result["relay_audit"], other["relay_audit"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+{
+  "train_sessions": 60,
+  "test_sessions": 20,
+  "purge_sessions": 3,
+  "min_folds": 3,
+  "min_train_closed_trades": 10,
+  "min_closed_trades": 30,
+  "min_positive_fold_ratio": 0.6,
+  "stress_cost_multiplier": 2.0,
+  "bootstrap_samples": 1000,
+  "bootstrap_block_sessions": 5,
+  "random_seed": 42
+}

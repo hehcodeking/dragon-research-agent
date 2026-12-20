@@ -29,7 +29,7 @@ class ResearchAgent:
     def run(self, context):
         from ..realtime import recommend_realtime
         context.report = recommend_realtime(context.frame, context.config)
-        return f"生成 {len(context.report.get('candidates', []))} 个研究候选；blocked={context.report.get('blocked')}。"
+        return f"生成 {len(context.report.get('candidates', []))} 个诊断候选；blocked={context.report.get('blocked')}。"
 
 
 class EvidenceAgent:
@@ -46,7 +46,8 @@ class EvidenceAgent:
         stages = sum(1 for row in context.report.get("candidates", [])
                      for key in ("auction_0925", "intraday_1000")
                      if row.get("model_v2", {}).get(key))
-        return f"附加 {stages} 份冻结阶段证据；缺失项保持未计分。"
+        apply = context.report.get("watch_policy", {})
+        return f"附加 {stages} 份冻结阶段证据；观察结论由 {apply.get('owner', 'model_v2')} 给出。"
 
 
 class SafetyAgent:
@@ -66,10 +67,15 @@ class SafetyAgent:
                    (stages.get("auction_0925"), stages.get("intraday_1000"))):
                 if row.get("action") != "回避":
                     raise ValueError("V2 veto must downgrade the candidate")
+            if row.get("action") == "重点观察":
+                from ..structure import governing_v2_stage, stage_can_promote
+                _, stage = governing_v2_stage(stages)
+                if not stage_can_promote(stage) or row.get("recommendation_eligible") is not True:
+                    raise ValueError("重点观察 requires complete V2 evidence and environment gates")
         report["agent_safety"] = {"checked": True, "live_order_route": "disabled",
                                   "candidates_checked": len(candidates),
                                   "invariants": ["allow_entries=false", "execution_ready=false",
-                                                 "target_weight=0", "V2否决优先"]}
+                                                 "target_weight=0", "V2否决优先", "重点观察需完整V2证据"]}
         return f"验证 {len(candidates)} 个候选；实盘路由保持关闭。"
 
 

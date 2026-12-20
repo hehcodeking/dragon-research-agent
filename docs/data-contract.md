@@ -22,7 +22,7 @@ save_json("data/snapshot-2026-09-30.json", snapshot)
 | `/api/a-share/special-data/limit-up-pool` | 上海零点 date_ms，全量分页 | 200 条/页，最多 40 页；核对总数、页数、页大小、重复代码、页间时间戳 |
 | `/api/a-share/special-data/limit-down-pool` | 同上 | 缺失或错误不会补成 0 |
 | `/api/a-share/special-data/limit-break-pool` | 同上 | 缺失或错误不会补成 0 |
-| `/api/a-share/prices/snapshot` | 仅当采集日等于所选交易日；按池内完整 thscode 批量请求 | 首版最多 100 只，默认 30；不传不存在的日期、排序或分页参数 |
+| `/api/a-share/prices/snapshot` | 仅当采集日等于所选交易日；按池内研究名单及可选 `extra_symbols` 批量请求 | 研究名单加估值代码合计最多 100 只，默认研究 30；估值代码只进入 `mark_quotes`，不传不存在的日期、排序或分页参数 |
 
 先完成全市场三个股票池，再按连板数、封单额、完整代码排序截取研究列表。因此 `market.limit_up_count` / `limit_down_count` / `broken_count` 保留完整市场口径，不会变成 30 只样本统计。池分页不完整时对应计数为 `null`，并设置 `coverage.complete=false`。日历未知也会阻止完整性确认。行情缺失与市场池覆盖分开：不会因为行情失败伪造市场计数，也不会切换为模拟数据。
 
@@ -35,6 +35,7 @@ save_json("data/snapshot-2026-09-30.json", snapshot)
 - 任一使用中的时间戳晚于本机采集结束时刻将直接报错。时间戳缺失、跨日错配、分页期间变更都会形成数据质量问题。
 - 连板天梯每档最多 4 只且含次日封板字段 `seal_nextday`，因此未接入排名。未来扩展不能把该字段用于当日信号。
 - 竞价快照时间戳是响应组装时间，也不具备历史日期参数；没有可信逐股行情时间时不把它作为已通过新鲜度校验的订单依据。竞价风向标可以按日期取数，但同样需要保存采集可得时间。
+- 日线回放开仓需要快照行上的 `auction_amount` 与不晚于 09:30 的 `auction_asof`。当前 `collect` 不自动写入这些字段；缺失时回放跳过买入，不用全日成交额或成交量代替。
 
 ## 字段和执行边界
 

@@ -3,6 +3,8 @@
   "symbol": "600001.SH",
   "side": "buy",
   "quantity": 100,
+  "theme": "合成算力",
+  "max_entry_price": 12.36,
   "quote": {
     "symbol": "600001.SH",
     "name": "演示龙头甲",

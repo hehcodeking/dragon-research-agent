@@ -11,13 +11,16 @@ DAY2 = "2026-09-29"
 AT1 = DAY1 + "T09:30:00+08:00"
 AT2 = DAY2 + "T09:30:00+08:00"
 ZERO_COST = {"slippage_bps": 0, "commission_rate": 0, "min_commission": 0,
-             "stamp_tax_rate": 0, "transfer_fee_rate": 0}
+             "stamp_tax_rate": 0, "transfer_fee_rate": 0,
+             "max_trade_risk": .02, "max_portfolio_risk": .06}
+# Existing T+1 / gap tests deliberately use 20% holdings to isolate those rules.
+LARGE_POSITION = {"max_trade_risk": .02, "max_portfolio_risk": .06}
 
 
 def quote(symbol="600001.SH", price=10, at=AT1, **overrides):
     return {"symbol": symbol, "price": price, "prev_close": 10, "limit_up": 11,
             "limit_down": 9, "quote_asof": at, "is_st": False, "is_new": False,
-            "suspended": False, **overrides}
+            "suspended": False, "theme": "测试主题", **overrides}
 
 
 class ExecutionTests(unittest.TestCase):
@@ -62,15 +65,15 @@ class ExecutionTests(unittest.TestCase):
     def test_idempotency_atomic_persistence_and_reload(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "ledger.json"
-            one = PaperBroker(path)
-            two = PaperBroker(path)
+            one = PaperBroker(path, LARGE_POSITION)
+            two = PaperBroker(path, LARGE_POSITION)
             first = one.submit("stable", "600001.SH", "buy", 1900, quote(), AT1)
             self.assertEqual(first["status"], "filled")
             duplicate = two.submit("stable", "600001.SH", "buy", 1900, quote(price=10.5), AT1)
             self.assertEqual(first, duplicate)
             with self.assertRaises(ValueError):
                 two.submit("stable", "600001.SH", "buy", 1800, quote(), AT1)
-            next_fill = two.submit("other", "600002.SH", "buy", 1900, quote(symbol="600002.SH"), AT1)
+            next_fill = two.submit("other", "600002.SH", "buy", 1900, quote(symbol="600002.SH", theme="另一主题"), AT1)
             self.assertEqual(next_fill["status"], "filled")
             status = one.status()  # stale in-memory instance must reload under lock
             saved = json.loads(path.read_text())
@@ -82,7 +85,7 @@ class ExecutionTests(unittest.TestCase):
                 PaperBroker(path, {"initial_capital": 200000})
 
     def test_fee_slippage_and_post_trade_position_cap(self):
-        broker = PaperBroker()
+        broker = PaperBroker(config=LARGE_POSITION)
         reject = broker.submit("too-big", "600001.SH", "buy", 2000, quote(), AT1)
         self.assertEqual(reject["reason"], "max_stock_weight")
         fill = broker.submit("fit", "600001.SH", "buy", 1900, quote(), AT1)

@@ -21,4 +21,5 @@ jobs:
       - run: python -m pip install --no-deps -e .
       - run: python -m unittest discover -s tests -v
       - run: python -m dragon_agent demo --out /tmp/dragon-agent-demo
+      - run: python -m dragon_agent validate --input /tmp/dragon-agent-demo/history.json --out /tmp/dragon-agent-validation
       - run: python -m dragon_agent agent-architecture --out /tmp/dragon-agent-architecture.json

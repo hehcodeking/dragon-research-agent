@@ -6,9 +6,10 @@ invented. Auction turnover is never relabeled as intraday stock turnover.
 from datetime import datetime, time as dt_time
 import time
 
-from .data import (ApiError, DataError, SHANGHAI, SYMBOL, _bool, _date, _number, _pool,
-                   _timestamp, _now)
+from .data import (ApiError, DataError, SHANGHAI, SYMBOL, _bool, _date, _mark_quote_row,
+                   _normalize_mark_symbols, _number, _pool, _timestamp, _now)
 from .auction_units import auction_volume_fields
+from .structure import build_previous_structure, select_watch_symbols
 
 ASSEMBLY_CLOCK_SKEW_SECONDS = 2
 
@@ -100,13 +101,14 @@ class RealtimeCollector:
     history_limit bounds individual previous-day daily-bar calls per session.
     Current-day data is never reused as a fallback for failed refreshes.
     """
-    def __init__(self, client, max_symbols=20, history_limit=20, sleep=time.sleep):
+    def __init__(self, client, max_symbols=20, history_limit=20, sleep=time.sleep, extra_symbols=None):
         if type(max_symbols) is not int or not 1 <= max_symbols <= 100:
             raise ValueError("max_symbols must be 1..100")
         if type(history_limit) is not int or not 0 <= history_limit <= max_symbols:
             raise ValueError("history_limit must be 0..max_symbols")
         self.client, self.max_symbols, self.history_limit = client, max_symbols, history_limit
         self._sleep, self._context = sleep, None
+        self.extra_symbols = list(extra_symbols or [])
 
     def _previous_context(self, today, prior):
         if self._context and self._context["date"] == today.isoformat():
@@ -119,9 +121,7 @@ class RealtimeCollector:
             merged[row["thscode"]] = {"up": row, "broken": {}}
         for row in broken["rows"]:
             merged.setdefault(row["thscode"], {"up": {}, "broken": {}})["broken"] = row
-        selected = sorted(merged, key=lambda symbol: (
-            -(_number(merged[symbol]["up"].get("continue_day_cnt"), integer=True) or 0),
-            -(_number(merged[symbol]["up"].get("seal_money")) or 0), symbol))[:self.max_symbols]
+        selected = select_watch_symbols(merged, self.max_symbols)
         histories = {}
         start_ms = int(datetime.combine(prior, dt_time(), SHANGHAI).timestamp() * 1000)
         end_ms = int(datetime.combine(prior, dt_time(23, 59, 59), SHANGHAI).timestamp() * 1000)
@@ -146,7 +146,8 @@ class RealtimeCollector:
         context = {"date": today.isoformat(), "previous_date": prior.isoformat(), "merged": merged,
                    "selected": selected, "histories": histories, "available_at": captured.isoformat(),
                    "complete": up["complete"] and broken["complete"], "issues": issues,
-                   "universe_size": len(merged), "history_limit": self.history_limit}
+                   "universe_size": len(merged), "history_limit": self.history_limit,
+                   "structure": build_previous_structure(merged, up["complete"] and broken["complete"])}
         # An incomplete universe is retried at the next refresh, not permanently cached.
         if context["complete"]:
             self._context = context
@@ -179,16 +180,18 @@ class RealtimeCollector:
             return frame
         context = self._previous_context(today, prior)
         selected = context["selected"]
+        mark_symbols = _normalize_mark_symbols(self.extra_symbols, selected)
+        quote_symbols = list(dict.fromkeys(selected + mark_symbols))
         issues.extend(context["issues"])
         quotes, auction_rows, auction_data = {}, {}, {}
         quote_stamp, auction_stamp = None, None
-        if selected:
+        if quote_symbols:
             try:
-                data = self.client.get("/api/a-share/prices/snapshot", {"thscodes": ",".join(selected)})
+                data = self.client.get("/api/a-share/prices/snapshot", {"thscodes": ",".join(quote_symbols)})
                 quote_stamp = _timestamp(data.get("timestamp"))
                 if quote_stamp is None or quote_stamp.date() != today or quote_stamp > _now():
                     raise DataError("Invalid current quote batch timestamp.")
-                quotes = _rows(data, set(selected), "quotes")
+                quotes = _rows(data, set(quote_symbols), "quotes")
             except DataError as exc:
                 if isinstance(exc, ApiError) and exc.code in (2001, 2003):
                     raise
@@ -244,10 +247,14 @@ class RealtimeCollector:
         captured = _now()
         if captured.date() != today:
             raise DataError("Capture crossed trading dates; discard and refresh.")
+        if mark_symbols:
+            frame["mark_quotes"] = [_mark_quote_row(symbol, quotes.get(symbol), quote_stamp)
+                                    for symbol in mark_symbols]
         frame.update(asof=captured.isoformat(), available_at=captured.isoformat(),
                      market_asof=quote_stamp.isoformat() if quote_stamp else None,
                      previous_available_at=context["available_at"], session_status=session_status(captured, is_trading_day))
         frame["coverage"]["complete"] = context["complete"]
+        frame["structure"] = context.get("structure") or build_previous_structure(context["merged"], context["complete"])
         frame["provenance"].update({"universe_size": context["universe_size"], "selected_symbols": len(selected),
             "historical_bars_limit": self.history_limit, "previous_context_cached_at": context["available_at"],
             "current_turnover_source": "current_break_pool_only", "auction_timestamp_semantics": "response_assembly_not_individual_quote",

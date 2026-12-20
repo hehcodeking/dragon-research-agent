@@ -29,12 +29,12 @@ flowchart LR
 | Agent | 输入 | 输出 | 责任边界 |
 | --- | --- | --- | --- |
 | Market Data | provider/import | frame | 获取数据并验证帧版本 |
-| Research | frame, config | report | 排序、时点与覆盖门禁 |
-| V2 Evidence | frame, report, assessments | report.model_v2 | 冻结双阶段证据，缺失不补分 |
-| Safety | report | safety_invariants | 强制研究输出不能成为订单 |
+| Research | frame, config | report | 诊断排序、时点与覆盖门禁；不单独给出重点观察 |
+| V2 Evidence | frame, report, assessments | report.model_v2 | 冻结双阶段证据，缺失不补分，并决定重点观察 |
+| Safety | report | safety_invariants | 强制研究输出不能成为订单；重点观察必须有完整 V2 证据 |
 | Publisher | frame, report, connection | JSON, HTML | 原子发布报告与 Console |
 
-Safety Agent 要求实时报告始终满足 `allow_entries=false`、`execution_ready=false`、`target_weight=0`，并保证 V2 否决项优先降级。这个边界使数据和评分层即使发生错误，也不能越过执行层。
+Safety Agent 要求实时报告始终满足 `allow_entries=false`、`execution_ready=false`、`target_weight=0`，并保证 V2 否决项优先降级。`重点观察` 必须对应当前主导且完整、通过环境门禁的 V2 阶段：10:00 冻结后由盘中阶段确认，不能由九因子诊断分或单独的 9:25 高分产生。这个边界使数据和评分层即使发生错误，也不能越过执行层。
 
 ## 扩展方法
 

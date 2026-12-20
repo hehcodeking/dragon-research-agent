@@ -74,15 +74,28 @@ def parser():
     d = sub.add_parser("collect", help="从同花顺读取行情池并分析；需要本地 API Key")
     d.add_argument("--date", default=None, help="上海日期 YYYY-MM-DD，默认今天")
     d.add_argument("--max-symbols", type=int, default=30)
+    d.add_argument("--mark-symbols", default="", help="逗号分隔的额外估值代码，不进入研究排名")
+    d.add_argument("--ledger", default="state/paper.json", help="若模拟账本存在，自动补其持仓估值")
     d.add_argument("--out", default="reports/market")
     d = sub.add_parser("replay", help="对按时间记录的快照数组做次会话开盘回放")
     d.add_argument("--input", required=True, help="JSON 数组；参考 demo 生成的 history.json")
     d.add_argument("--out", default="reports/replay")
+    d.add_argument("--continuous", action=argparse.BooleanOptionalAction, default=True,
+                   help="连续账户回放（默认）；--no-continuous 则每个会话开盘重置为空仓")
+    d.add_argument("--benchmark-cold-start", action="store_true",
+                   help="连续回放时附带冷启动对照指标")
+    d = sub.add_parser("validate", help="滚动样本外验证、成本压力与研究成熟度检查")
+    d.add_argument("--input", required=True, help="按时间记录的每日收盘快照数组")
+    d.add_argument("--grid", help="有限参数网格 JSON；最多 32 组，仅调整研究参数")
+    d.add_argument("--settings", help="训练/检验/隔离窗口与证据阈值 JSON")
+    d.add_argument("--out", default="reports/validation")
     d = sub.add_parser("realtime", help="竞价/盘中观察名单；只读，不下单")
     d.add_argument("--input", help="导入实时特征快照，不传则调用真实接口")
     d.add_argument("--max-symbols", type=int, default=20)
     d.add_argument("--history-limit", type=int, default=None, help="最多补充多少只股票的昨日日线，默认同候选上限")
     d.add_argument("--out", default="reports/realtime")
+    d.add_argument("--mark-symbols", default="", help="逗号分隔的额外估值代码，不进入实时研究排名")
+    d.add_argument("--ledger", default="state/paper.json", help="若模拟账本存在，自动补其持仓到估值请求")
     d.add_argument("--watch", action="store_true", help="持续刷新，Ctrl-C 停止；首次缓存昨日上下文")
     d.add_argument("--interval", type=int, default=60, help="刷新间隔秒，最低 30")
     d.add_argument("--cycles", type=int, default=0, help="watch 刷新次数，0 为持续运行")
@@ -152,7 +165,8 @@ def main(argv=None):
             frames = demo_snapshots()
             # Show a high-information session; the replay covers all fixture sessions.
             snapshot = frames[2]
-            report, result = analyze(snapshot, config, historical=True), replay(frames, config)
+            report, result = (analyze(snapshot, config, historical=True, prior_snapshots=frames[:2]),
+                              replay(frames, config, benchmark_cold_start=True))
             summary = _research_files(args.out, report, snapshot, result)
             save_json(Path(args.out) / "history.json", frames)
             frame = realtime_demo_frame()
@@ -191,7 +205,12 @@ def main(argv=None):
             if args.command == "collect":
                 from .data import collect_snapshot
                 day = args.date or datetime.now(SHANGHAI).date().isoformat()
-                snapshot = collect_snapshot(HithinkClient(), day, args.max_symbols)
+                extras = [item.strip() for item in str(args.mark_symbols).split(",") if item.strip()]
+                ledger = Path(args.ledger)
+                if ledger.exists():
+                    from .execution import PaperBroker
+                    extras.extend(PaperBroker(ledger, config).status().get("positions", {}))
+                snapshot = collect_snapshot(HithinkClient(), day, args.max_symbols, extra_symbols=extras)
                 historical = day != datetime.now(SHANGHAI).date().isoformat()
             else:
                 snapshot, historical = load_snapshot(args.input), args.historical
@@ -200,11 +219,29 @@ def main(argv=None):
         elif args.command == "replay":
             from .backtest import replay
             frames = read_json(args.input)
-            result = replay(frames, config)
-            report = analyze(frames[-1], config, historical=True)
+            result = replay(frames, config, continuous=args.continuous,
+                             benchmark_cold_start=args.benchmark_cold_start)
+            report = analyze(frames[-1], config, historical=True, prior_snapshots=frames[:-1])
             summary = _research_files(args.out, report, frames[-1], result)
-            summary.update(metrics=result["metrics"], result_valid=result["result_valid"])
+            summary.update(metrics=result["metrics"], result_valid=result["result_valid"],
+                           account_mode=result["account_mode"])
+            if result.get("benchmark_cold_start"):
+                summary["benchmark_cold_start"] = result["benchmark_cold_start"]["metrics"]
             print_summary(summary)
+        elif args.command == "validate":
+            from .validation import markdown_report, walk_forward
+            result = walk_forward(read_json(args.input), config,
+                                  read_json(args.grid) if args.grid else None,
+                                  read_json(args.settings) if args.settings else None)
+            save_json(Path(args.out) / "validation.json", result)
+            report_path = Path(args.out) / "validation.md"
+            report_path.write_text(markdown_report(result), encoding="utf-8")
+            print_summary({"report": str(report_path.resolve()),
+                           "audit": str((Path(args.out) / "validation.json").resolve()),
+                           "research_gate": result["research_gate"], "live_ready": False,
+                           "folds": len(result["folds"]), "oos": result["oos"],
+                           "cost_stress": result["cost_stress"], "failed_checks": result["failed_checks"],
+                           "data_issues": result["data_issues"]})
         elif args.command == "realtime":
             from .realtime_data import RealtimeCollector
             from .model_v2 import V2Tracker
@@ -214,8 +251,15 @@ def main(argv=None):
                 raise ValueError("导入文件不能作为真实持续刷新源")
             if args.interval < 30 or args.cycles < 0:
                 raise ValueError("刷新间隔不能低于 30 秒；次数不能小于 0")
-            collector = None if args.input else RealtimeCollector(HithinkClient(), args.max_symbols,
-                            args.max_symbols if args.history_limit is None else args.history_limit)
+            extras = [item.strip() for item in str(args.mark_symbols).split(",") if item.strip()]
+            ledger = Path(args.ledger)
+            if ledger.exists():
+                from .execution import PaperBroker
+                extras.extend(PaperBroker(ledger, config).status().get("positions", {}).keys())
+            collector = None if args.input else RealtimeCollector(
+                HithinkClient(), args.max_symbols,
+                args.max_symbols if args.history_limit is None else args.history_limit,
+                extra_symbols=extras)
             tracker = V2Tracker(Path(args.out) / "v2-state.json")
             cycle = 0
             while True:
@@ -247,7 +291,8 @@ def main(argv=None):
             broker = PaperBroker(args.ledger, config)
             if args.command == "paper-order":
                 order = read_json(args.input)
-                allowed = {"order_id", "symbol", "side", "quantity", "quote", "asof", "exposure_cap"}
+                allowed = {"order_id", "symbol", "side", "quantity", "quote", "asof", "exposure_cap",
+                           "theme", "max_entry_price"}
                 if not isinstance(order, dict) or set(order) - allowed:
                     raise ValueError("模拟订单格式错误或含未知字段")
                 print_summary(broker.submit(**order))

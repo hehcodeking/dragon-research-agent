@@ -47,9 +47,10 @@ class RealtimeTests(unittest.TestCase):
         report = recommend(frame())
         row = report["candidates"][0]
         self.assertFalse(report["blocked"])
-        self.assertEqual(row["action"], "重点观察")
-        self.assertTrue(row["recommendation_eligible"])
+        self.assertEqual(row["action"], "等待确认")
+        self.assertFalse(row["recommendation_eligible"])
         self.assertEqual(row["confidence"], 1)
+        self.assertEqual(row["score_role"], "feature_diagnostics")
         self.assertFalse(row["eligible"])
         self.assertFalse(row["execution_ready"])
         self.assertEqual(row["target_weight"], 0)
@@ -187,10 +188,13 @@ class RealtimeTests(unittest.TestCase):
                 self.assertLess(row["confidence"], 1)
 
     def test_supported_scope_and_risk_flags_are_explainable(self):
-        for field, value in (("symbol", "300001.SZ"), ("is_st", True), ("is_new", True), ("suspended", True)):
+        for field, value in (("symbol", "830001.BJ"), ("is_st", True), ("is_new", True), ("suspended", True)):
             sample = frame()
             sample["stocks"][0][field] = value
             self.assertEqual(recommend(sample)["candidates"][0]["action"], "回避")
+        growth = frame()
+        growth["stocks"][0]["symbol"] = "300001.SZ"
+        self.assertNotEqual(recommend(growth)["candidates"][0]["action"], "回避")
         sample = frame()
         sample["stocks"][0]["is_st"] = 0
         self.assertEqual(recommend(sample)["candidates"][0]["action"], "等待确认")

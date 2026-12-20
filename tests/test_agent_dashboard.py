@@ -27,6 +27,8 @@ class AgentDashboardTests(unittest.TestCase):
         self.assertIn('id="observe-side"', html)
         self.assertIn("R.source==='demo'?'realtime.html':'index.html'", html)
         self.assertIn("导出运行追踪", html)
+        self.assertIn("v0.6.0", html)
+        self.assertNotIn("v0.3", html)
         payload = re.search(r'<script id="payload" type="application/json">(.*?)</script>', html, re.S)
         value = json.loads(payload.group(1))
         self.assertEqual(value["report"]["agent_trace"]["run_id"], "abc123")

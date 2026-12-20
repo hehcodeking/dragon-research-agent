@@ -15,10 +15,10 @@ git status --short --ignored
 ```bash
 git init
 git add .
-git commit -m "Initial public release: Dragon Research Agent v0.3.0"
+git commit -m "Initial public release: Dragon Research Agent v0.6.0"
 git branch -M main
 git remote add origin YOUR_REPOSITORY_URL
 git push -u origin main
 ```
 
-建议首个 Release 使用标签 `v0.3.0`，说明它是研究和教学项目，真实行情只读，实盘路由关闭，不包含有效性或收益承诺。
+建议首个 Release 使用标签 `v0.6.0`，说明它是研究和教学项目，真实行情只读，实盘路由关闭，不包含有效性或收益承诺。
